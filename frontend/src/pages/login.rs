@@ -11,6 +11,12 @@ pub fn login() -> Html {
                 <a href="/auth/login" class="login-button">
                     { "Sign in with Google" }
                 </a>
+                // A plain link, not a router link: `/vendor` is a separate app
+                // root chosen at page load, so it needs a full navigation.
+                <p class="login-vendor-link">
+                    { "Vendor? " }
+                    <a href="/vendor">{ "View your open items" }</a>
+                </p>
             </div>
         </div>
     }

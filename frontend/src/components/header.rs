@@ -50,6 +50,7 @@ pub fn header(props: &HeaderProps) -> Html {
     };
 
     html! {
+        <>
         <header class="header">
             <nav>
                 <Link<Route> to={Route::Home}>
@@ -72,9 +73,12 @@ pub fn header(props: &HeaderProps) -> Html {
                     </button>
                 </div>
             </nav>
-            if *show_manage_vendors {
-                <ManageVendorsModal on_close={on_manage_vendors_close} />
-            }
         </header>
+        // Mounted beside the header, not inside it: `.header` sets white text
+        // and white links, which the dialog's white card would inherit.
+        if *show_manage_vendors {
+            <ManageVendorsModal on_close={on_manage_vendors_close} />
+        }
+        </>
     }
 }
