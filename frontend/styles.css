@@ -940,6 +940,16 @@ main {
     background: #2980b9;
 }
 
+.login-card .login-vendor-link {
+    font-size: 0.9rem;
+    color: #7f8c8d;
+    margin: 1.5rem 0 0;
+}
+
+.login-vendor-link a {
+    color: #3498db;
+}
+
 /* Vendor management */
 .vendor-archived {
     opacity: 0.5;
