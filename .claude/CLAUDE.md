@@ -93,6 +93,16 @@ SHA-256 of the nonce is stored. `/vendor/verify` claims it with a conditional
 `VendorAuth` extractor reloads the vendor on every request and rejects archived
 ones, so archiving a vendor cuts live sessions immediately.
 
+**The vendor sees each open item's description, notes and status history.**
+`GET /vendor/api/items` embeds an `activity` timeline per item: every note and
+every status change with its comment, attributed by display name, the same
+entries staff see in the item modal. There is no internal-only note: anything
+written on an item is readable by that vendor for as long as the item is open,
+including notes written before this existed. Candid assessment belongs in the
+risk register, which the portal never reads. The queries are scoped by
+`action_items.vendor_id` from the session, never by an item ID in the request,
+and completed or deleted items drop out along with their timelines.
+
 ### Mail transports are swappable and validated at startup
 
 `MAIL_BACKEND` selects `smtp`, `resend`, or `log` behind the `Mailer` trait.
@@ -229,8 +239,8 @@ item reappears somewhere. The current set is `items::list_items_internal`,
 `items::get`, `items::update` (filtering there is what stops an edit
 resurrecting an item), `items::go_redirect`, `ensure_item_exists` in
 `routes/mod.rs` (which covers every note and status route), the vendor item
-counts in `vendors.rs`, both halves of the `activity.rs` UNION, and both queries
-in the vendor portal.
+counts in `vendors.rs`, both halves of the `activity.rs` UNION, and all three
+queries in the vendor portal (items, status history, notes).
 
 Restoring is an admin CLI operation, deliberately not in the web UI:
 
@@ -397,7 +407,7 @@ Read-only, magic-link authenticated. Not under `/api/*` and never accept a staff
 | GET | `/vendor/verify` | nonce | Consume link, set portal cookie |
 | POST | `/vendor/logout` | none | Clear portal cookie |
 | GET | `/vendor/api/me` | portal | Current vendor + session expiry |
-| GET | `/vendor/api/items` | portal | That vendor's open items |
+| GET | `/vendor/api/items` | portal | That vendor's open items, each with description and activity timeline |
 
 ## Environment Variables
 
