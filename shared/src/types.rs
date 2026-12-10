@@ -440,11 +440,42 @@ pub struct VendorPortalMe {
     pub session_expires_at: DateTime<Utc>,
 }
 
+/// One entry in an item's activity timeline as shown to a vendor contact:
+/// the same notes and status changes staff see in the item modal, read-only.
+///
+/// Authors are display names only; no user IDs or emails cross this boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VendorPortalActivity {
+    Note {
+        timestamp: DateTime<Utc>,
+        author: String,
+        content: String,
+    },
+    StatusChange {
+        timestamp: DateTime<Utc>,
+        author: String,
+        /// `None` for the item's first recorded status.
+        from_status: Option<String>,
+        to_status: String,
+        comment: Option<String>,
+    },
+}
+
+impl VendorPortalActivity {
+    pub fn timestamp(&self) -> DateTime<Utc> {
+        match self {
+            Self::Note { timestamp, .. } | Self::StatusChange { timestamp, .. } => *timestamp,
+        }
+    }
+}
+
 /// A single open item as shown to an external vendor contact.
 ///
-/// Intentionally narrower than `ActionItemResponse`: it omits internal user IDs,
-/// the creating staff member, and note history. Only the assigned owner's display
-/// name is exposed, so the vendor knows who to chase.
+/// Narrower than `ActionItemResponse`: it omits internal user IDs, the creating
+/// staff member and anything about risks. The description and the activity
+/// timeline (notes and status changes) **are** included, so anything staff
+/// write there on an open item is visible to the vendor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VendorPortalItem {
     pub id: String,
@@ -458,6 +489,8 @@ pub struct VendorPortalItem {
     pub create_date: NaiveDate,
     pub due_date: Option<NaiveDate>,
     pub status_changed_at: DateTime<Utc>,
+    /// Notes and status changes, newest first.
+    pub activity: Vec<VendorPortalActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

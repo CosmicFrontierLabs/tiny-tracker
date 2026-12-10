@@ -1,5 +1,6 @@
 //! Read-only vendor portal: a vendor contact enters their work email, receives a
-//! single-use magic link, and gets a session limited to that vendor's open items.
+//! single-use magic link, and gets a session limited to that vendor's open items,
+//! including each item's description, notes and status history.
 //!
 //! Threat model notes:
 //!
@@ -25,17 +26,18 @@ use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use shared::{
-    ApiError, CreateVendorAllowedDomain, VendorAllowedDomainResponse, VendorPortalItem,
-    VendorPortalLinkRequest, VendorPortalLinkResponse, VendorPortalMe,
+    ApiError, CreateVendorAllowedDomain, VendorAllowedDomainResponse, VendorPortalActivity,
+    VendorPortalItem, VendorPortalLinkRequest, VendorPortalLinkResponse, VendorPortalMe,
 };
 use std::sync::Arc;
 
 use crate::db::schema::{
-    action_items, categories, status_history, vendor_allowed_domains, vendor_magic_links, vendors,
+    action_items, categories, notes, status_history, users, vendor_allowed_domains,
+    vendor_magic_links, vendors,
 };
 use crate::mail::Email;
 use crate::models::{
-    ActionItem, Category, NewVendorAllowedDomain, NewVendorMagicLink, StatusHistory, Vendor,
+    ActionItem, Category, NewVendorAllowedDomain, NewVendorMagicLink, Note, StatusHistory, Vendor,
     VendorAllowedDomain,
 };
 use crate::AppState;
@@ -360,36 +362,148 @@ pub async fn me(auth: VendorAuth) -> Response {
     .into_response()
 }
 
-/// Current status of every item belonging to a vendor, in one query.
+/// What the timeline needs from one `status_history` row.
+#[derive(Debug, Clone)]
+struct StatusRow {
+    item_id: String,
+    status: String,
+    changed_at: DateTime<Utc>,
+    author: String,
+    comment: Option<String>,
+}
+
+/// What the timeline needs from one `notes` row.
+#[derive(Debug, Clone)]
+struct NoteRow {
+    item_id: String,
+    created_at: DateTime<Utc>,
+    author: String,
+    content: String,
+}
+
+/// Current status and full activity timeline for one item.
+#[derive(Debug, Default)]
+struct ItemTimeline {
+    /// Latest status and when it was set; `None` if the item has no history.
+    current: Option<(String, DateTime<Utc>)>,
+    /// Notes and status changes, newest first.
+    activity: Vec<VendorPortalActivity>,
+}
+
+/// Fold status rows and notes into a per-item timeline.
 ///
-/// Mirrors `items::current_status` but batched: the portal renders a whole list
-/// and per-item status lookups would be N+1.
-async fn statuses_for_vendor(
+/// Pure so it can be tested without a database. Each status change is paired
+/// with the status before it, which is why status rows are sorted here rather
+/// than trusting the caller's order.
+fn build_timelines(
+    mut statuses: Vec<StatusRow>,
+    notes: Vec<NoteRow>,
+) -> std::collections::HashMap<String, ItemTimeline> {
+    let mut timelines: std::collections::HashMap<String, ItemTimeline> =
+        std::collections::HashMap::new();
+
+    statuses.sort_by_key(|row| row.changed_at);
+    for row in statuses {
+        let timeline = timelines.entry(row.item_id).or_default();
+        let from_status = timeline.current.take().map(|(status, _)| status);
+        timeline.current = Some((row.status.clone(), row.changed_at));
+        timeline.activity.push(VendorPortalActivity::StatusChange {
+            timestamp: row.changed_at,
+            author: row.author,
+            from_status,
+            to_status: row.status,
+            comment: row.comment.filter(|c| !c.trim().is_empty()),
+        });
+    }
+
+    for row in notes {
+        timelines
+            .entry(row.item_id)
+            .or_default()
+            .activity
+            .push(VendorPortalActivity::Note {
+                timestamp: row.created_at,
+                author: row.author,
+                content: row.content,
+            });
+    }
+
+    for timeline in timelines.values_mut() {
+        timeline
+            .activity
+            .sort_by_key(|entry| std::cmp::Reverse(entry.timestamp()));
+    }
+    timelines
+}
+
+/// Every status change on a vendor's live items, with the display name of who
+/// made it. One query for the whole list: per-item lookups would be N+1.
+async fn status_rows_for_vendor(
     conn: &mut AsyncPgConnection,
     vendor_id: i32,
-) -> std::collections::HashMap<String, (String, DateTime<Utc>)> {
-    let rows: Vec<StatusHistory> = status_history::table
+) -> Result<Vec<StatusRow>, diesel::result::Error> {
+    let rows: Vec<(StatusHistory, String)> = status_history::table
         .inner_join(action_items::table.on(action_items::id.eq(status_history::action_item_id)))
+        .inner_join(users::table.on(users::id.eq(status_history::changed_by_id)))
         .filter(action_items::vendor_id.eq(vendor_id))
         .filter(action_items::deleted_at.is_null())
-        .order(status_history::changed_at.asc())
-        .select(StatusHistory::as_select())
+        .select((StatusHistory::as_select(), users::name))
         .load(conn)
-        .await
-        .unwrap_or_default();
+        .await?;
 
-    // Ascending order means the last write for each item wins.
-    let mut latest = std::collections::HashMap::new();
-    for row in rows {
-        latest.insert(row.action_item_id, (row.status, row.changed_at));
-    }
-    latest
+    Ok(rows
+        .into_iter()
+        .map(|(row, author)| StatusRow {
+            item_id: row.action_item_id,
+            status: row.status,
+            changed_at: row.changed_at,
+            author,
+            comment: row.comment,
+        })
+        .collect())
+}
+
+/// Every note on a vendor's live items, with the author's display name.
+///
+/// Scoped by `action_items.vendor_id`, never by an item ID from the request,
+/// so a portal session cannot reach another vendor's notes.
+async fn note_rows_for_vendor(
+    conn: &mut AsyncPgConnection,
+    vendor_id: i32,
+) -> Result<Vec<NoteRow>, diesel::result::Error> {
+    let rows: Vec<(Note, String)> = notes::table
+        .inner_join(action_items::table.on(action_items::id.eq(notes::action_item_id)))
+        .inner_join(users::table.on(users::id.eq(notes::author_id)))
+        .filter(action_items::vendor_id.eq(vendor_id))
+        .filter(action_items::deleted_at.is_null())
+        .select((Note::as_select(), users::name))
+        .load(conn)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(row, author)| NoteRow {
+            item_id: row.action_item_id,
+            created_at: row.created_at,
+            author,
+            content: row.content,
+        })
+        .collect())
 }
 
 pub async fn list_items(State(state): State<Arc<AppState>>, auth: VendorAuth) -> Response {
     let mut conn = match super::get_conn(&state).await {
         Ok(c) => c,
         Err(resp) => return resp,
+    };
+
+    let fetch_failed = |what: &str, e: diesel::result::Error| {
+        tracing::error!("Failed to fetch vendor portal {what}: {e}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError::internal_error("Failed to fetch items")),
+        )
+            .into_response()
     };
 
     let items: Vec<(ActionItem, Category)> = match action_items::table
@@ -402,24 +516,27 @@ pub async fn list_items(State(state): State<Arc<AppState>>, auth: VendorAuth) ->
         .await
     {
         Ok(items) => items,
-        Err(e) => {
-            tracing::error!("Failed to fetch vendor portal items: {e}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError::internal_error("Failed to fetch items")),
-            )
-                .into_response();
-        }
+        Err(e) => return fetch_failed("items", e),
     };
 
-    let statuses = statuses_for_vendor(&mut conn, auth.vendor.id).await;
+    // A failed status query must not fall back to "no history": that would
+    // show completed items as open.
+    let statuses = match status_rows_for_vendor(&mut conn, auth.vendor.id).await {
+        Ok(rows) => rows,
+        Err(e) => return fetch_failed("status history", e),
+    };
+    let notes = match note_rows_for_vendor(&mut conn, auth.vendor.id).await {
+        Ok(rows) => rows,
+        Err(e) => return fetch_failed("notes", e),
+    };
+    let mut timelines = build_timelines(statuses, notes);
 
     let result: Vec<VendorPortalItem> = items
         .into_iter()
         .filter_map(|(item, category)| {
-            let (status, status_changed_at) = statuses
-                .get(&item.id)
-                .cloned()
+            let timeline = timelines.remove(&item.id).unwrap_or_default();
+            let (status, status_changed_at) = timeline
+                .current
                 .unwrap_or_else(|| ("New".to_string(), item.created_at));
 
             if CLOSED_STATUSES.contains(&status.as_str()) {
@@ -437,6 +554,7 @@ pub async fn list_items(State(state): State<Arc<AppState>>, auth: VendorAuth) ->
                 create_date: item.create_date,
                 due_date: item.due_date,
                 status_changed_at,
+                activity: timeline.activity,
             })
         })
         .collect();
@@ -670,5 +788,91 @@ mod tests {
         let b = generate_nonce();
         assert_eq!(a.len(), 43);
         assert_ne!(a, b);
+    }
+
+    fn at(minute: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(2026, 1, 1, 12, minute, 0).unwrap()
+    }
+
+    fn status(item: &str, status: &str, minute: u32, comment: Option<&str>) -> StatusRow {
+        StatusRow {
+            item_id: item.to_string(),
+            status: status.to_string(),
+            changed_at: at(minute),
+            author: "Staff".to_string(),
+            comment: comment.map(str::to_string),
+        }
+    }
+
+    fn note(item: &str, content: &str, minute: u32) -> NoteRow {
+        NoteRow {
+            item_id: item.to_string(),
+            created_at: at(minute),
+            author: "Staff".to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn timeline_merges_notes_and_status_changes_newest_first() {
+        // Status rows deliberately out of order: the query does not sort.
+        let timelines = build_timelines(
+            vec![
+                status("AD-001", "In Progress", 20, Some("Started")),
+                status("AD-001", "New", 0, None),
+            ],
+            vec![note("AD-001", "Waiting on drawings", 10)],
+        );
+
+        let timeline = &timelines["AD-001"];
+        assert_eq!(timeline.current, Some(("In Progress".to_string(), at(20))));
+        assert_eq!(
+            timeline.activity,
+            vec![
+                VendorPortalActivity::StatusChange {
+                    timestamp: at(20),
+                    author: "Staff".to_string(),
+                    from_status: Some("New".to_string()),
+                    to_status: "In Progress".to_string(),
+                    comment: Some("Started".to_string()),
+                },
+                VendorPortalActivity::Note {
+                    timestamp: at(10),
+                    author: "Staff".to_string(),
+                    content: "Waiting on drawings".to_string(),
+                },
+                VendorPortalActivity::StatusChange {
+                    timestamp: at(0),
+                    author: "Staff".to_string(),
+                    from_status: None,
+                    to_status: "New".to_string(),
+                    comment: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn timeline_keeps_items_separate() {
+        let timelines = build_timelines(
+            vec![status("AD-001", "New", 0, None)],
+            vec![note("AD-002", "Only a note", 5)],
+        );
+
+        assert_eq!(timelines["AD-001"].activity.len(), 1);
+        // A note alone gives an item activity but no current status, so the
+        // caller's "New" fallback still applies.
+        assert_eq!(timelines["AD-002"].current, None);
+        assert_eq!(timelines["AD-002"].activity.len(), 1);
+    }
+
+    #[test]
+    fn blank_status_comments_are_dropped() {
+        let timelines = build_timelines(vec![status("AD-001", "New", 0, Some("  "))], vec![]);
+        assert!(matches!(
+            &timelines["AD-001"].activity[0],
+            VendorPortalActivity::StatusChange { comment: None, .. }
+        ));
     }
 }
