@@ -4,15 +4,21 @@
 //! `/api/*` call, so a vendor session cannot accidentally reach staff data. The
 //! component has two states — request a link, or view the vendor's open items —
 //! chosen by whether `/vendor/api/me` accepts the session cookie.
+//!
+//! Each item expands to its description and activity timeline: the same notes
+//! and status changes staff see in the item modal, with no way to edit them.
 
 use gloo_net::http::Request;
-use shared::{VendorPortalItem, VendorPortalMe};
+use shared::{VendorPortalActivity, VendorPortalItem, VendorPortalMe};
+use std::collections::HashSet;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
 
 use crate::components::tracking_ids::tracking_id_chips;
 
+use crate::pages::item_detail::linkify_text;
+use crate::pages::risk_style::format_datetime;
 use crate::pages::status_style::{priority_class, status_class};
 
 /// Read `?error=` off the current URL, so `/vendor/verify` can explain why it
@@ -177,6 +183,8 @@ struct OpenItemsProps {
 #[function_component(OpenItems)]
 fn open_items(props: &OpenItemsProps) -> Html {
     let signing_out = use_state(|| false);
+    // IDs of the items whose detail row is open. Several can be open at once.
+    let expanded = use_state(HashSet::<String>::new);
 
     let on_sign_out = {
         let signing_out = signing_out.clone();
@@ -228,42 +236,145 @@ fn open_items(props: &OpenItemsProps) -> Html {
                             </tr>
                         </thead>
                         <tbody>
-                            { for props.items.iter().map(|item| html! {
-                                <tr key={item.id.clone()}>
-                                    <td>{ &item.id }</td>
-                                    <td class="item-title">{ &item.title }</td>
-                                    <td>
-                                        { match item.vendor_tracking_ids.as_deref() {
-                                            Some(ids) if !ids.trim().is_empty() => tracking_id_chips(ids),
-                                            _ => html! { "-" },
-                                        } }
-                                    </td>
-                                    <td>{ &item.category }</td>
-                                    <td>
-                                        <span class={priority_class(&item.priority)}>
-                                            { &item.priority }
-                                        </span>
-                                    </td>
-                                    <td>
-                                        <span class={status_class(&item.status)}>
-                                            { &item.status }
-                                        </span>
-                                    </td>
-                                    <td>
-                                        { item.due_date
-                                            .map(|d| d.format("%Y-%m-%d").to_string())
-                                            .unwrap_or_else(|| "-".to_string()) }
-                                    </td>
-                                </tr>
+                            { for props.items.iter().map(|item| {
+                                let is_open = expanded.contains(&item.id);
+                                let on_toggle = {
+                                    let expanded = expanded.clone();
+                                    let id = item.id.clone();
+                                    Callback::from(move |_: MouseEvent| {
+                                        let mut next = (*expanded).clone();
+                                        if !next.remove(&id) {
+                                            next.insert(id.clone());
+                                        }
+                                        expanded.set(next);
+                                    })
+                                };
+                                html! {
+                                    <>
+                                    <tr key={item.id.clone()} class={classes!("portal-item-row", is_open.then_some("open"))}>
+                                        <td>
+                                            <button
+                                                type="button"
+                                                class="portal-item-toggle"
+                                                onclick={on_toggle}
+                                                aria-expanded={is_open.to_string()}
+                                                title={ if is_open { "Hide details" } else { "Show description and activity" } }
+                                            >
+                                                <span class="portal-item-caret">{ if is_open { "▾" } else { "▸" } }</span>
+                                                { &item.id }
+                                            </button>
+                                        </td>
+                                        <td class="item-title">{ &item.title }</td>
+                                        <td>
+                                            { match item.vendor_tracking_ids.as_deref() {
+                                                Some(ids) if !ids.trim().is_empty() => tracking_id_chips(ids),
+                                                _ => html! { "-" },
+                                            } }
+                                        </td>
+                                        <td>{ &item.category }</td>
+                                        <td>
+                                            <span class={priority_class(&item.priority)}>
+                                                { &item.priority }
+                                            </span>
+                                        </td>
+                                        <td>
+                                            <span class={status_class(&item.status)}>
+                                                { &item.status }
+                                            </span>
+                                        </td>
+                                        <td>
+                                            { item.due_date
+                                                .map(|d| d.format("%Y-%m-%d").to_string())
+                                                .unwrap_or_else(|| "-".to_string()) }
+                                        </td>
+                                    </tr>
+                                    if is_open {
+                                        <tr key={format!("{}-detail", item.id)} class="portal-item-detail-row">
+                                            <td colspan="7">{ item_detail(item) }</td>
+                                        </tr>
+                                    }
+                                    </>
+                                }
                             })}
                         </tbody>
                     </table>
                 }
 
                 <p class="vendor-portal-footer">
-                    { "This is a read-only view. Reply to your usual contact to add or update an item." }
+                    { "This is a read-only view. Select an item's ID to see its description and activity. \
+                       Reply to your usual contact to add or update an item." }
                 </p>
             </main>
         </div>
+    }
+}
+
+/// The expanded, read-only body of one item: full title, description and the
+/// activity timeline, laid out like the staff item modal minus every control.
+fn item_detail(item: &VendorPortalItem) -> Html {
+    html! {
+        <div class="portal-item-detail">
+            // The table cell truncates long titles; show it whole here.
+            <h3 class="portal-item-detail-title">{ &item.title }</h3>
+
+            <h4>{ "Description" }</h4>
+            <div class="description-content">
+                { match item.description.as_deref() {
+                    Some(desc) if !desc.trim().is_empty() => linkify_text(desc),
+                    _ => html! { <span class="placeholder">{ "No description." }</span> },
+                } }
+            </div>
+
+            <h4>{ "Activity" }</h4>
+            if item.activity.is_empty() {
+                <p class="no-updates">{ "No activity yet." }</p>
+            } else {
+                <ul class="updates-list">
+                    { for item.activity.iter().map(activity_entry) }
+                </ul>
+            }
+        </div>
+    }
+}
+
+fn activity_entry(entry: &VendorPortalActivity) -> Html {
+    match entry {
+        VendorPortalActivity::Note {
+            timestamp,
+            author,
+            content,
+        } => html! {
+            <li class="update-item">
+                <div class="update-header">
+                    <span class="update-author">{ author }</span>
+                    <span class="update-date">{ format_datetime(timestamp) }</span>
+                </div>
+                <div class="update-content">{ linkify_text(content) }</div>
+            </li>
+        },
+        VendorPortalActivity::StatusChange {
+            timestamp,
+            author,
+            from_status,
+            to_status,
+            comment,
+        } => html! {
+            <li class="update-item status-change-item">
+                <div class="update-header">
+                    <span class="status-change-label">{ format!("Status changed by {author}") }</span>
+                    <span class="update-date">{ format_datetime(timestamp) }</span>
+                </div>
+                <div class="status-change-content">
+                    if let Some(from) = from_status {
+                        <span class={classes!("status-badge", status_class(from))}>{ from }</span>
+                        <span class="arrow">{ " → " }</span>
+                    }
+                    <span class={classes!("status-badge", status_class(to_status))}>{ to_status }</span>
+                    if let Some(c) = comment {
+                        <div class="status-comment">{ c }</div>
+                    }
+                </div>
+            </li>
+        },
     }
 }

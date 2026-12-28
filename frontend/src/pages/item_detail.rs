@@ -57,7 +57,9 @@ pub struct ItemDetailModalProps {
     pub on_close: Callback<()>,
 }
 
-fn linkify_text(text: &str) -> Html {
+/// Render text with bare `http(s)://` URLs turned into links. Everything
+/// else stays a text node, so user content is never interpreted as markup.
+pub(crate) fn linkify_text(text: &str) -> Html {
     let url_regex = Regex::new(r"(https?://[^\s<>\[\]()]+)").unwrap();
     let mut result = Vec::new();
     let mut last_end = 0;
